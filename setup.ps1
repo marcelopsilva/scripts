@@ -16,12 +16,6 @@ Start-Process winget -ArgumentList "install --id=VideoLAN.VLC -e" -Wait
 Write-Host "Instalando Google.Chrome via winget"
 Start-Process winget -ArgumentList "install --id=Google.Chrome -e" -Wait
 
-# Write-Host "Instalando Firefox via winget"
-# Start-Process winget -ArgumentList "install --id=Mozilla.Firefox -e --accept-source-agreements --accept-package-agreements --locale pt-BR" -Wait
-
-Write-Host "Instalando Google.Drive via winget"
-Start-Process winget -ArgumentList "install --id=Google.Drive -e" -Wait
-
 Write-Host "Instalando Adobe Reader via winget"
 Start-Process winget -ArgumentList "install --id=Adobe.Acrobat.Reader.64-bit -e --accept-source-agreements --accept-package-agreements --locale pt-BR" -Wait
 
@@ -29,12 +23,38 @@ Write-Host "Instalando uBlock Origin no Microsoft Edge"
 $edgeExtensionId = "odfafepnkmbhccpbejgmiehpchacaeak"
 Start-Process "microsoft-edge:https://microsoftedge.microsoft.com/addons/detail/$edgeExtensionId"
 
-Write-Host "Instalando uBlock Origin no Firefox"
-$firefoxExtensionId = "ublock-origin@mozilla.org"
-Start-Process "firefox.exe" -ArgumentList "--install-addon https://addons.mozilla.org/firefox/downloads/latest/$firefoxExtensionId"
-
 Write-Host "Instalando WinRAR via winget"
 Start-Process winget -ArgumentList "install --id=RARLab.WinRAR -e --accept-source-agreements --accept-package-agreements" -Wait
+
+# Script para baixar AnyDesk e copiar para área de trabalho
+
+Write-Host "Iniciando download do AnyDesk..."
+
+# Define caminhos
+$desktop = [System.IO.Path]::Combine([Environment]::GetFolderPath("Desktop"))
+$downloadPath = "$env:TEMP\AnyDesk.exe"
+
+# URL de download do AnyDesk (versão portável)
+$url = "https://download.anydesk.com/AnyDesk.exe"
+
+# Baixa o arquivo
+try {
+    Write-Host "Baixando AnyDesk de $url..."
+    Invoke-WebRequest -Uri $url -OutFile $downloadPath -UseBasicParsing
+    Write-Host "Download concluído com sucesso!"
+    
+    # Copia para área de trabalho
+    Write-Host "Copiando para área de trabalho..."
+    Copy-Item -Path $downloadPath -Destination "$desktop\AnyDesk.exe" -Force
+    Write-Host "Arquivo copiado para: $desktop\AnyDesk.exe"
+    
+    # Remove arquivo temporário
+    Remove-Item -Path $downloadPath -Force
+    Write-Host "Limpeza concluída!"
+}
+catch {
+    Write-Host "Erro ao baixar ou copiar o arquivo: $_" -ForegroundColor Red
+}
 
 Write-Host "Instalando Visual C++ Redistributable Runtimes"
 Start-Process winget -ArgumentList "install --id=Microsoft.VCRedist.2015+.x64 -e" -Wait
@@ -72,7 +92,7 @@ Start-Process winget -ArgumentList "upgrade --all --accept-source-agreements --a
 Write-Host "Executando script de ativação"
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Force
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$ScriptWeb = "https://massgrave.dev/get"
+$ScriptWeb = "https://get.activated.win"
 $ScriptContent = (Invoke-WebRequest -Uri $ScriptWeb -UseBasicParsing).Content
 Invoke-Expression $ScriptContent
 
