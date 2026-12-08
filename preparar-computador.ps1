@@ -129,6 +129,28 @@
         }
     }
 
+    # Pasta em ProgramData para o script gravar como administrador. Um usuário comum consegue criar a pasta antes e
+    # decidir onde o administrador grava. Por isso ela não pode ser atalho, e o dono e as permissões são refeitos a cada
+    # rodada: administradores e SYSTEM gravam, usuários só leem (o usuário anexa o log no chamado). Usada também pela
+    # parte rede-dhcp.
+    function New-PastaProtegida([string] $Caminho) {
+        if (Test-Path -LiteralPath $Caminho) {
+            $item = Get-Item -LiteralPath $Caminho -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Caminho é um atalho (junction ou link). Apague e rode de novo." }
+            if (-not $item.PSIsContainer) { throw "$Caminho é um arquivo, e não uma pasta. Apague e rode de novo." }
+        }
+        else { New-Item -ItemType Directory -Path $Caminho -Force | Out-Null }
+        $administradores = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetOwner($administradores)
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($regra in @(@('S-1-5-32-544', 'FullControl'), @('S-1-5-18', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
+            $conta = New-Object Security.Principal.SecurityIdentifier $regra[0]
+            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($conta, $regra[1], 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+        }
+        Set-Acl -LiteralPath $Caminho -AclObject $acl
+    }
+
     # Com -Parte, os parâmetros dela chegam soltos no $Resto ("-Versao", "2.8.91", "-Remover"...) e viram uma tabela.
     function ConvertTo-Parametros([object[]] $Lista) {
         $tabela = @{}
@@ -369,7 +391,7 @@
     }
 
     function Save-Anterior($Placas) {
-        if (-not (Test-Path -Path $PastaAnterior)) { New-Item -ItemType Directory -Path $PastaAnterior -Force | Out-Null }
+        New-PastaProtegida $PastaAnterior   # do script principal
         $arquivo = Join-Path $PastaAnterior ('anterior-{0:yyyyMMdd-HHmmss}.json' -f (Get-Date))
         [pscustomobject]@{ Computador = $env:COMPUTERNAME; Data = (Get-Date).ToString('s'); Placas = $Placas } |
             ConvertTo-Json -Depth 5 | Set-Content -Path $arquivo -Encoding UTF8
@@ -599,20 +621,65 @@
         @($itens | Sort-Object -Property @{ Expression = { $_.Nome -like 'TAP*' } }, Nome)
     }
 
+    function Test-Atalho([IO.FileSystemInfo] $Item) { [bool] ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
+
+    # Um usuário comum pode trocar uma pasta do perfil dele por um atalho (junction) para uma pasta do sistema, para o
+    # script apagá-la como administrador. Fica de fora a pasta que é atalho ou que passa por um atalho dentro do perfil.
+    function Test-CaminhoComAtalho([string] $Base, [string] $Caminho) {
+        $atual = $Caminho
+        while ($atual -and $atual.Length -gt $Base.TrimEnd('\').Length) {
+            $item = Get-Item -LiteralPath $atual -Force -ErrorAction SilentlyContinue
+            if ($item -and (Test-Atalho $item)) { return $true }
+            $atual = Split-Path -Path $atual -Parent
+        }
+        $false
+    }
+
     function Get-PastasConfiguracao {
-        $pastas = @()
+        $candidatas = @()
         foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }) {
-            $pastas += Join-Path $base 'OpenVPN'
-            $pastas += Join-Path $base 'OpenVPN Connect'
+            $candidatas += ,@($base, (Join-Path $base 'OpenVPN'))
+            $candidatas += ,@($base, (Join-Path $base 'OpenVPN Connect'))
         }
         $perfis = Get-ChildItem -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' |
             ForEach-Object { (Get-ItemProperty -Path $_.PSPath).ProfileImagePath } |
             Where-Object { $_ -and (Test-Path -LiteralPath $_ -ErrorAction SilentlyContinue) }
         foreach ($perfil in $perfis) {
-            $pastas += Join-Path $perfil 'OpenVPN'
-            $pastas += Join-Path $perfil 'AppData\Roaming\OpenVPN Connect'
+            $candidatas += ,@($perfil, (Join-Path $perfil 'OpenVPN'))
+            $candidatas += ,@($perfil, (Join-Path $perfil 'AppData\Roaming\OpenVPN Connect'))
         }
-        @($pastas | Where-Object { Test-Path -LiteralPath $_ -ErrorAction SilentlyContinue } | Select-Object -Unique)
+        $pastas = foreach ($candidata in $candidatas) {
+            if (-not (Test-Path -LiteralPath $candidata[1] -ErrorAction SilentlyContinue)) { continue }
+            if (Test-CaminhoComAtalho $candidata[0] $candidata[1]) {
+                Write-Host "  fica: $($candidata[1]) é ou passa por um atalho (junction ou link)" -ForegroundColor Yellow
+                continue
+            }
+            $candidata[1]
+        }
+        @($pastas | Select-Object -Unique)
+    }
+
+    # Lista e apaga sem entrar em atalhos: um atalho dentro da pasta sai sozinho, sem o que está do outro lado.
+    function Get-ArquivosOvpn([string] $Caminho) {
+        foreach ($filho in @(Get-ChildItem -LiteralPath $Caminho -Force -ErrorAction SilentlyContinue)) {
+            if (Test-Atalho $filho) { continue }
+            if ($filho.PSIsContainer) { Get-ArquivosOvpn $filho.FullName }
+            elseif ($filho.Extension -eq '.ovpn') { $filho }
+        }
+    }
+
+    function Remove-PastaSemAtalhos([string] $Caminho) {
+        $item = Get-Item -LiteralPath $Caminho -Force
+        if (-not (Test-Atalho $item)) {
+            foreach ($filho in @(Get-ChildItem -LiteralPath $Caminho -Force)) {
+                if ($filho.PSIsContainer -and -not (Test-Atalho $filho)) { Remove-PastaSemAtalhos $filho.FullName; continue }
+                if (-not (Test-Atalho $filho) -and ($filho.Attributes -band [IO.FileAttributes]::ReadOnly)) {
+                    $filho.Attributes = $filho.Attributes -bxor [IO.FileAttributes]::ReadOnly
+                }
+                $filho.Delete()   # arquivo, ou o próprio atalho
+            }
+        }
+        $item.Delete()   # pasta vazia, ou o próprio atalho
     }
 
     function Stop-OpenVpn {
@@ -659,7 +726,7 @@
         if (-not $itens.Count -and -not $pastas.Count) { Write-Host 'Nada do OpenVPN neste computador.' -ForegroundColor Green; return }
         foreach ($item in $itens) { Write-Host "  programa: $($item.Nome) $($item.Versao)" -ForegroundColor Yellow }
         foreach ($pasta in $pastas) {
-            $ovpn = @(Get-ChildItem -LiteralPath $pasta -Recurse -Filter '*.ovpn' -ErrorAction SilentlyContinue).Count
+            $ovpn = @(Get-ArquivosOvpn $pasta).Count
             Write-Host "  pasta: $pasta ($ovpn configuração(ões) .ovpn)" -ForegroundColor Yellow
         }
         if ($Simular) { Write-Host 'Nada foi removido.'; return }
@@ -688,7 +755,7 @@
         else {
             foreach ($pasta in $pastas) {
                 if (-not (Test-Path -LiteralPath $pasta)) { continue }
-                try { Remove-Item -LiteralPath $pasta -Recurse -Force; Write-Host "Apagada: $pasta" }
+                try { Remove-PastaSemAtalhos $pasta; Write-Host "Apagada: $pasta" }
                 catch { $falhas++; Write-Host "Não deu para apagar $pasta : $($_.Exception.Message)" -ForegroundColor Red }
             }
         }
@@ -2073,7 +2140,7 @@ catch {
 
         # Daqui em diante, tudo o que aparece na tela vai para o log.
         if ($EnviarLogPara -and $EnviarLogPara -notmatch '^https://\S+$') { throw '-EnviarLogPara precisa de uma URL https.' }
-        if (-not (Test-Path -Path $PastaLog)) { New-Item -ItemType Directory -Path $PastaLog -Force | Out-Null }
+        New-PastaProtegida $PastaLog
         $arquivoLog = Join-Path $PastaLog ('{0}-{1:yyyyMMdd-HHmmss}.log' -f $env:COMPUTERNAME, (Get-Date))
         Start-Transcript -Path $arquivoLog | Out-Null
 
