@@ -22,7 +22,8 @@
 # Parâmetros (cada parte só roda se receber o que precisa):
 #   -Dhcp                       passa para DHCP as placas de rede com IP ou DNS fixo (parte rede-dhcp). Roda primeiro,
 #                               para o inventário já sair com o IP novo.
-#   -RemoverOpenVpn             remove o OpenVPN e as configurações de conexão dele (parte remover-openvpn).
+#   -RemoverOpenVpn             remove o OpenVPN e a pasta de configuração do programa (parte remover-openvpn). As
+#                               pastas do OpenVPN no perfil dos usuários são listadas e ficam.
 #   -FortiClient                link do instalador do FortiClient VPN. Instala só se não houver nenhum FortiClient,
 #                               de qualquer versão (parte forticlient).
 #   -GlpiServidor, -GlpiTag     GLPI Agent: URL do GLPI e etiqueta do inventário (parte glpi-agent).
@@ -549,9 +550,13 @@
     #   - fecha o OpenVPN e para os serviços dele;
     #   - desinstala, sem janela, o OpenVPN (OpenVPN GUI, 2.x), o OpenVPN Connect e o driver TAP-Windows da OpenVPN:
     #     tudo o que estiver no Painel de Controle com nome ou fabricante OpenVPN;
-    #   - depois, apaga as pastas de configuração: a do programa e as pastas "OpenVPN" e "OpenVPN Connect" de cada
-    #     usuário. As configurações de conexão (.ovpn) costumam levar o certificado e a chave da VPN: sem o programa,
-    #     elas só ficam como risco. Se alguma desinstalação falhar, as pastas ficam;
+    #   - depois, apaga as pastas de configuração do programa, em Arquivos de Programas. As configurações de conexão
+    #     (.ovpn) costumam levar o certificado e a chave da VPN: sem o programa, elas só ficam como risco. Se alguma
+    #     desinstalação falhar, as pastas ficam;
+    #   - as pastas "OpenVPN" e "OpenVPN Connect" do perfil de cada usuário são listadas, com quantos .ovpn têm, e
+    #     ficam. O dono do perfil pode trocar uma delas por um atalho (junction) para uma pasta do sistema enquanto o
+    #     script roda, e o administrador apagaria o que está do outro lado. Elas se apagam entrando com a conta do
+    #     próprio usuário, que só consegue apagar o que já era dele;
     #   - se o Windows pedir para reiniciar (driver de rede), avisa e não reinicia sozinho.
     $Codigos['remover-openvpn'] = {
     [CmdletBinding()]
@@ -629,8 +634,8 @@
 
     function Test-Atalho([IO.FileSystemInfo] $Item) { [bool] ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
 
-    # Um usuário comum pode trocar uma pasta do perfil dele por um atalho (junction) para uma pasta do sistema, para o
-    # script apagá-la como administrador. Fica de fora a pasta que é atalho ou que passa por um atalho dentro do perfil.
+    # Uma pasta trocada por um atalho (junction) levaria o script a apagar, como administrador, o que está do outro lado.
+    # Fica de fora a pasta que é atalho ou que passa por um atalho abaixo da base (Arquivos de Programas ou o perfil).
     function Test-CaminhoComAtalho([string] $Base, [string] $Caminho) {
         $atual = $Caminho
         while ($atual -and $atual.Length -gt $Base.TrimEnd('\').Length) {
@@ -644,15 +649,15 @@
     function Get-PastasConfiguracao {
         $candidatas = @()
         foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }) {
-            $candidatas += ,@($base, (Join-Path $base 'OpenVPN'))
-            $candidatas += ,@($base, (Join-Path $base 'OpenVPN Connect'))
+            $candidatas += ,@($base, (Join-Path $base 'OpenVPN'), $false)
+            $candidatas += ,@($base, (Join-Path $base 'OpenVPN Connect'), $false)
         }
         $perfis = Get-ChildItem -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' |
             ForEach-Object { (Get-ItemProperty -Path $_.PSPath).ProfileImagePath } |
             Where-Object { $_ -and (Test-Path -LiteralPath $_ -ErrorAction SilentlyContinue) }
         foreach ($perfil in $perfis) {
-            $candidatas += ,@($perfil, (Join-Path $perfil 'OpenVPN'))
-            $candidatas += ,@($perfil, (Join-Path $perfil 'AppData\Roaming\OpenVPN Connect'))
+            $candidatas += ,@($perfil, (Join-Path $perfil 'OpenVPN'), $true)
+            $candidatas += ,@($perfil, (Join-Path $perfil 'AppData\Roaming\OpenVPN Connect'), $true)
         }
         $pastas = foreach ($candidata in $candidatas) {
             if (-not (Test-Path -LiteralPath $candidata[1] -ErrorAction SilentlyContinue)) { continue }
@@ -660,7 +665,7 @@
                 Write-Host "  fica: $($candidata[1]) é ou passa por um atalho (junction ou link)" -ForegroundColor Yellow
                 continue
             }
-            [pscustomobject]@{ Base = $candidata[0]; Caminho = $candidata[1] }
+            [pscustomobject]@{ Base = $candidata[0]; Caminho = $candidata[1]; NoPerfil = $candidata[2] }
         }
         @($pastas | Sort-Object -Property Caminho -Unique)
     }
@@ -674,8 +679,8 @@
         }
     }
 
-    # A pasta pode virar atalho depois da lista, enquanto o OpenVPN é desinstalado: o caminho inteiro, desde o perfil,
-    # é conferido de novo a cada nível, na hora de apagar. Se virou atalho, fica.
+    # Só para as pastas de Arquivos de Programas, onde um usuário comum não grava. Mesmo assim, o caminho inteiro é
+    # conferido de novo a cada nível, na hora de apagar. Se virou atalho, fica.
     function Remove-PastaSemAtalhos([string] $Base, [string] $Caminho) {
         if (Test-CaminhoComAtalho $Base $Caminho) { throw 'virou um atalho (junction ou link) e ficou' }
         $item = Get-Item -LiteralPath $Caminho -Force
@@ -688,6 +693,16 @@
         }
         if (Test-CaminhoComAtalho $Base $Caminho) { throw 'virou um atalho (junction ou link) e ficou' }
         $item.Delete()
+    }
+
+    # As pastas no perfil de um usuário não são apagadas aqui (ver o cabeçalho da parte): só aparecem na lista.
+    function Write-PastasPerfil($Lista) {
+        if (-not $Lista.Count) { return }
+        foreach ($pasta in $Lista) {
+            $ovpn = @(Get-ArquivosOvpn $pasta.Caminho).Count
+            Write-Host "  fica: $($pasta.Caminho) ($ovpn configuração(ões) .ovpn), no perfil do usuário" -ForegroundColor Yellow
+        }
+        Write-Host '  As pastas no perfil de um usuário ficam: para apagar, entre com a conta do usuário.' -ForegroundColor Yellow
     }
 
     function Stop-OpenVpn {
@@ -727,16 +742,23 @@
         if (-not $Interativo -and -not $Aplicar -and -not $Simular) { throw 'Use -Aplicar para remover ou -Simular para só ver.' }
 
         $itens = @(Get-OpenVpn)
-        $pastas = if ($ManterConfiguracao) { @() } else { @(Get-PastasConfiguracao) }
+        $encontradas = if ($ManterConfiguracao) { @() } else { @(Get-PastasConfiguracao) }
+        $pastas = @($encontradas | Where-Object { -not $_.NoPerfil })
+        $pastasPerfil = @($encontradas | Where-Object { $_.NoPerfil })
 
         Write-Host ''
         Write-Host "OpenVPN em $env:COMPUTERNAME" -ForegroundColor Cyan
-        if (-not $itens.Count -and -not $pastas.Count) { Write-Host 'Nada do OpenVPN neste computador.' -ForegroundColor Green; return }
+        if (-not $itens.Count -and -not $pastas.Count) {
+            if ($pastasPerfil.Count) { Write-Host 'Nada do OpenVPN para remover neste computador.' -ForegroundColor Green; Write-PastasPerfil $pastasPerfil }
+            else { Write-Host 'Nada do OpenVPN neste computador.' -ForegroundColor Green }
+            return
+        }
         foreach ($item in $itens) { Write-Host "  programa: $($item.Nome) $($item.Versao)" -ForegroundColor Yellow }
         foreach ($pasta in $pastas) {
             $ovpn = @(Get-ArquivosOvpn $pasta.Caminho).Count
             Write-Host "  pasta: $($pasta.Caminho) ($ovpn configuração(ões) .ovpn)" -ForegroundColor Yellow
         }
+        Write-PastasPerfil $pastasPerfil
         if ($Simular) { Write-Host 'Nada foi removido.'; return }
         if ($Interativo -and -not (Read-SimNao 'Remover tudo isso?' $false)) { Write-Host 'Nada feito.'; return }
 
@@ -771,6 +793,7 @@
         Write-Host ''
         if ($falhas) { Write-Host "Terminou com $falhas falha(s). O motivo está acima." -ForegroundColor Red }
         else { Write-Host "OpenVPN removido de $env:COMPUTERNAME." -ForegroundColor Green }
+        if ($pastasPerfil.Count) { Write-Host "Ficaram $($pastasPerfil.Count) pasta(s) do OpenVPN no perfil dos usuários, listadas acima." -ForegroundColor Yellow }
         if ($reiniciar) { Write-Host 'O Windows pede para reiniciar, para terminar de tirar o driver de rede. Reinicie quando puder.' -ForegroundColor Yellow }
     }
     catch {
