@@ -37,8 +37,10 @@
 #   -Parte                      roda só uma parte: rede-dhcp, remover-openvpn, forticlient, glpi-agent,
 #                               papel-de-parede ou tightvnc. Os outros parâmetros vão para ela.
 #
-# Tudo o que aparece na tela fica num log em C:\ProgramData\PreparacaoComputador, um arquivo por rodada (com -Parte,
-# não). Rodar de novo reconfigura o que for informado.
+# O log fica em C:\ProgramData\PreparacaoComputador, um arquivo por rodada (com -Parte, não). Com -EnviarLogPara, a tela
+# mostra só uma barra de progresso e, no fim, uma linha dizendo se o relatório chegou ao suporte: as mensagens vão só
+# para o log. Sem -EnviarLogPara, no menu e com -Parte, as mensagens aparecem na tela. Rodar de novo reconfigura o que
+# for informado.
 #
 # Salvar este arquivo em UTF-8 SEM BOM. Com BOM, o "irm | iex" falha.
 # Não colocar aqui endereços, links, etiquetas nem nomes de clientes: o repositório é público.
@@ -69,6 +71,12 @@
     $UrlScript = 'https://raw.githubusercontent.com/marcelopsilva/scripts/refs/heads/main/preparar-computador.ps1'
     $PastaLog = Join-Path $env:ProgramData 'PreparacaoComputador'
     $Interativo = ($PSBoundParameters.Count -eq 0)
+    # O comando do usuário: a tela mostra só a barra de progresso, e as mensagens vão só para o log, que segue para o
+    # suporte. O menu e o -Parte são do suporte e mostram tudo.
+    $Silencioso = (-not $Parte -and -not $Interativo -and [bool] $EnviarLogPara)
+    $Progresso = @{ Passo = 0; Total = 0 }
+    $LinhasLog = New-Object Collections.Generic.List[string]
+    $arquivoLog = $null
 
     function Test-Administrador {
         $identidade = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -95,12 +103,20 @@
         })
         $comando = if ($argumentos.Count) { "& ([scriptblock]::Create((irm '$UrlScript'))) $($argumentos -join ' ')" }
                    else { "irm '$UrlScript' | iex" }
-        Write-Warning 'É preciso um PowerShell de administrador. Abrindo uma janela de administrador: aceite o aviso do Windows.'
-        try {
-            Start-Process -FilePath (Get-Process -Id $PID).Path -Verb RunAs `
-                -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-Command', $comando)
+        if ($Silencioso) {
+            # A janela nova fecha depois do Enter: não fica um PowerShell de administrador aberto na mão do usuário,
+            # que pode ter recebido a senha de outra pessoa.
+            $comando = "$comando; Write-Host ''; Read-Host 'Pressione Enter para fechar esta janela' | Out-Null"
+            $opcoes = @('-NoProfile', '-NoLogo', '-ExecutionPolicy', 'Bypass', '-Command', $comando)
+            Show-Progresso 'Esperando a permissão de administrador'
         }
+        else {
+            Write-Warning 'É preciso um PowerShell de administrador. Abrindo uma janela de administrador: aceite o aviso do Windows.'
+            $opcoes = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-Command', $comando)
+        }
+        try { Start-Process -FilePath (Get-Process -Id $PID).Path -Verb RunAs -ArgumentList $opcoes }
         catch { Write-Host 'Sem a permissão de administrador, nada foi feito.' -ForegroundColor Red }
+        finally { Hide-Progresso }
     }
 
     function Read-SimNao([string] $Pergunta, [bool] $Padrao = $true) {
@@ -113,8 +129,47 @@
         }
     }
 
+    # A barra de progresso, só no modo silencioso. O $ProgressPreference deste script fica desligado, para o
+    # Invoke-WebRequest não desenhar a barra dele: aqui ele é ligado só para a chamada.
+    function Show-Progresso([string] $Texto) {
+        if (-not $Silencioso) { return }
+        $ProgressPreference = 'Continue'
+        $status = if ($Progresso.Total -and $Progresso.Passo) { "Passo $($Progresso.Passo) de $($Progresso.Total): $Texto" } else { $Texto }
+        $feito = if ($Progresso.Total) { [int] (100 * [Math]::Max(0, $Progresso.Passo - 1) / $Progresso.Total) } else { 0 }
+        Write-Progress -Id 1 -Activity 'Preparando o computador' -Status $status -PercentComplete $feito
+    }
+
+    function Hide-Progresso {
+        if (-not $Silencioso) { return }
+        $ProgressPreference = 'Continue'
+        Write-Progress -Id 1 -Activity 'Preparando o computador' -Completed
+    }
+
+    # Uma linha do log do modo silencioso: guardada para o envio e gravada no arquivo, quando ele já existe.
+    function Add-LinhaLog([string] $Texto) {
+        $linha = if ($Texto) { '{0:HH:mm:ss}  {1}' -f (Get-Date), $Texto } else { '' }
+        $LinhasLog.Add($linha)
+        if ($arquivoLog) { Add-Content -LiteralPath $arquivoLog -Value $linha -Encoding UTF8 }
+    }
+
+    # O que o Write-Host e o Write-Warning escreveram, desviado para o log (3>&1 6>&1), ou o que saiu solto.
+    function ConvertTo-TextoLog($Registro) {
+        if ($Registro -is [Management.Automation.InformationRecord]) { return "$($Registro.MessageData)" }
+        if ($Registro -is [Management.Automation.WarningRecord]) { return "AVISO: $($Registro.Message)" }
+        ($Registro | Out-String).TrimEnd()
+    }
+
+    # Mensagem fora da rodada desviada (o erro geral e o envio do log): no modo silencioso, vai só para o log.
+    function Write-Mensagem([string] $Texto, [string] $Cor = '') {
+        if ($Silencioso) { Add-LinhaLog $Texto }
+        elseif ($Cor) { Write-Host $Texto -ForegroundColor $Cor }
+        else { Write-Host $Texto }
+    }
+
     # Roda uma parte, que está neste arquivo, mais abaixo. A chamada escreve os parâmetros por extenso.
     function Invoke-Parte([string] $Titulo, [string] $Nome, [scriptblock] $Chamada) {
+        $Progresso.Passo += 1
+        Show-Progresso $Titulo
         Write-Host ''
         Write-Host "==== $Titulo" -ForegroundColor Cyan
         try { & $Chamada $Codigos[$Nome] }
@@ -219,9 +274,9 @@
         ($servico -and $servico.State -eq 'Running')
     }
 
-    # Manda o log ao suporte, que não tem acesso ao computador. Se não der, o arquivo fica no computador e a pasta
-    # abre com ele marcado, para o usuário anexar no chamado.
-    function Send-Log([string] $Url, [string] $Arquivo, $Resultado) {
+    # Manda o log ao suporte, que não tem acesso ao computador, e diz se chegou. Se não chegar, o arquivo fica no
+    # computador. Fora do modo silencioso, a pasta abre com ele marcado, para anexar no chamado.
+    function Send-Log([string] $Url, [string] $Texto, [string] $Arquivo, $Resultado) {
         $erro = ''
         try {
             $ips = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
@@ -235,7 +290,7 @@
                 ip         = $ips
                 falhas     = @($Resultado.Keys | Where-Object { -not $Resultado[$_] }).Count
                 resumo     = @($Resultado.Keys | ForEach-Object { if ($Resultado[$_]) { "ok     $_" } else { "FALHOU $_" } }) -join "`n"
-                log        = "$(Get-Content -LiteralPath $Arquivo -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)"
+                log        = $Texto
             }
             $corpo = [Text.Encoding]::UTF8.GetBytes(($dados | ConvertTo-Json -Compress))
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -244,16 +299,19 @@
                     $resposta = Invoke-RestMethod -Uri $Url -Method Post -ContentType 'application/json; charset=utf-8' -Body $corpo -UseBasicParsing
                     # O receber-log.gs responde {"ok": true|false, "mensagem": ...}.
                     if ($resposta -and $resposta.PSObject.Properties['ok'] -and -not $resposta.ok) { throw "o receptor recusou: $($resposta.mensagem)" }
-                    Write-Host 'Log enviado ao suporte.' -ForegroundColor Green
-                    return
+                    Write-Mensagem 'Log enviado ao suporte.' 'Green'
+                    return $true
                 }
                 catch { $erro = $_.Exception.Message; if ($tentativa -lt 3) { Start-Sleep -Seconds 5 } }
             }
         }
         catch { $erro = $_.Exception.Message }
-        Write-Host "Não deu para enviar o log ($erro)." -ForegroundColor Yellow
-        Write-Host "Anexe no chamado o arquivo $Arquivo (a pasta vai abrir com ele marcado)." -ForegroundColor Yellow
-        try { Start-Process -FilePath 'explorer.exe' -ArgumentList "/select,`"$Arquivo`"" } catch { }
+        Write-Mensagem "Não deu para enviar o log ($erro)." 'Yellow'
+        if (-not $Silencioso -and $Arquivo) {
+            Write-Host "Anexe no chamado o arquivo $Arquivo (a pasta vai abrir com ele marcado)." -ForegroundColor Yellow
+            try { Start-Process -FilePath 'explorer.exe' -ArgumentList "/select,`"$Arquivo`"" } catch { }
+        }
+        $false
     }
 
     # ============================================================================================================
@@ -1654,8 +1712,9 @@ catch {
     }
 
     function Invoke-Atualizador([string[]] $Argumentos) {
-        # Num processo separado, como a tarefa agendada faz. A saída vai para a tela, e só o código de saída volta.
-        & $PowerShellExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Atualizador @Argumentos | Out-Host
+        # Num processo separado, como a tarefa agendada faz. A saída vai como mensagem (para a tela, ou para o log no
+        # modo silencioso), e só o código de saída volta.
+        & $PowerShellExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Atualizador @Argumentos | ForEach-Object { Write-Host $_ }
         $LASTEXITCODE
     }
 
@@ -2149,31 +2208,29 @@ catch {
     # ============================================================================================================
 
     $resultado = [ordered]@{}
-    $arquivoLog = $null
-    try {
-        # Primeiro de tudo: sem administrador, não faz nada aqui e abre uma janela de administrador.
-        if (-not (Test-Administrador)) { Start-Administrador $PSBoundParameters; return }
+    $iniciada = $false
+    $transcrito = $false
+    $erroGeral = $false
+    $enviado = $false
 
-        # Uma parte sozinha, com os parâmetros dela, sem log nem resumo.
-        if ($Parte) {
-            $parametros = ConvertTo-Parametros $Resto
-            # O PowerShell aceita o começo do nome de um parâmetro: o -Remover de uma parte chega aqui como
-            # -RemoverOpenVpn, e o -Bloquear do papel de parede chega como o -Bloquear daqui. Esses voltam para a parte.
-            foreach ($chave in @($PSBoundParameters.Keys)) {
-                if (@('Parte', 'Resto') -contains $chave) { continue }
-                $destino = if ($chave -eq 'RemoverOpenVpn') { 'Remover' } else { $chave }
-                $parametros[$destino] = $PSBoundParameters[$chave]
-            }
-            & $Codigos[$Parte] @parametros
-            return
-        }
+    # A rodada completa: o log, as partes e o resumo. Roda com ponto (. $Rodada), no escopo daqui: o que ela muda nas
+    # variáveis vale no fim. No modo silencioso, só os avisos e as mensagens são desviados para o log (3>&1 6>&1). A
+    # saída de erro não é desviada: desviada, uma linha que um programa escreve no stderr derrubaria a parte.
+    $Rodada = {
+        if ($Silencioso) { Write-Host "Preparação de $env:COMPUTERNAME, $(Get-Date -Format 'dd/MM/yyyy HH:mm'), conta $env:USERDOMAIN\$env:USERNAME" }
         if ($Resto) { throw "Parâmetro desconhecido: $($Resto -join ' '). Os parâmetros de uma parte vão com -Parte." }
 
-        # Daqui em diante, tudo o que aparece na tela vai para o log.
+        # Daqui em diante, tudo vai para o log.
         if ($EnviarLogPara -and $EnviarLogPara -notmatch '^https://\S+$') { throw '-EnviarLogPara precisa de uma URL https.' }
         New-PastaProtegida $PastaLog
-        $arquivoLog = Join-Path $PastaLog ('{0}-{1:yyyyMMdd-HHmmss}.log' -f $env:COMPUTERNAME, (Get-Date))
-        Start-Transcript -Path $arquivoLog -NoClobber | Out-Null   # arquivo que já existe faz parar
+        $novoLog = Join-Path $PastaLog ('{0}-{1:yyyyMMdd-HHmmss}.log' -f $env:COMPUTERNAME, (Get-Date))
+        # Arquivo que já existe faz parar, nos dois casos.
+        if ($Silencioso) {
+            New-Item -ItemType File -Path $novoLog | Out-Null
+            if ($LinhasLog.Count) { Add-Content -LiteralPath $novoLog -Value $LinhasLog.ToArray() -Encoding UTF8 }
+        }
+        else { Start-Transcript -Path $novoLog -NoClobber | Out-Null; $transcrito = $true }
+        $arquivoLog = $novoLog
 
         if ($Interativo) {
             Write-Host ''
@@ -2198,6 +2255,7 @@ catch {
         if ($PapelDeParede) { $partes += 'papel de parede' }
         if ($VncPermitirDe) { $partes += 'TightVNC' }
         if (-not $partes.Count) { throw 'Nada para fazer: informe -Dhcp, -RemoverOpenVpn, -FortiClient, -GlpiServidor, -PapelDeParede ou -VncPermitirDe.' }
+        $Progresso.Total = $partes.Count + [int] [bool] $EnviarLogPara
 
         if ($Interativo) {
             Write-Host ''
@@ -2209,6 +2267,7 @@ catch {
         if ($Dhcp) {
             Invoke-Parte 'Rede: IP fixo para DHCP' 'rede-dhcp' { param($s) & $s -Aplicar }
             $resultado['Rede no DHCP'] = Test-Dhcp
+            Show-Progresso 'Esperando a rede voltar'
             Wait-Rede
         }
         # Antes do inventário, para ele já sair sem o OpenVPN.
@@ -2250,14 +2309,56 @@ catch {
             ForEach-Object { $_.IPAddress }) -join ', '
         Write-Host "  IP do computador: $ips"
     }
+
+    try {
+        # Primeiro de tudo: sem administrador, não faz nada aqui e abre uma janela de administrador.
+        if (-not (Test-Administrador)) { Start-Administrador $PSBoundParameters; return }
+
+        # Uma parte sozinha, com os parâmetros dela, sem log nem resumo.
+        if ($Parte) {
+            $parametros = ConvertTo-Parametros $Resto
+            # O PowerShell aceita o começo do nome de um parâmetro: o -Remover de uma parte chega aqui como
+            # -RemoverOpenVpn, e o -Bloquear do papel de parede chega como o -Bloquear daqui. Esses voltam para a parte.
+            foreach ($chave in @($PSBoundParameters.Keys)) {
+                if (@('Parte', 'Resto') -contains $chave) { continue }
+                $destino = if ($chave -eq 'RemoverOpenVpn') { 'Remover' } else { $chave }
+                $parametros[$destino] = $PSBoundParameters[$chave]
+            }
+            & $Codigos[$Parte] @parametros
+            return
+        }
+
+        $iniciada = $true
+        if ($Silencioso) {
+            try { $Host.UI.RawUI.WindowTitle = 'Preparando o computador' } catch { }
+            Show-Progresso 'Começando'
+            . $Rodada 3>&1 6>&1 | ForEach-Object { Add-LinhaLog (ConvertTo-TextoLog $_) }
+        }
+        else { . $Rodada }
+    }
     catch {
-        Write-Host "Erro: $($_.Exception.Message)" -ForegroundColor Red
+        $erroGeral = $true
+        Write-Mensagem "Erro: $($_.Exception.Message)" 'Red'
     }
     finally {
-        if ($arquivoLog) {
-            try { Stop-Transcript | Out-Null } catch { }
-            Write-Host "Log: $arquivoLog"
-            if ($EnviarLogPara) { Send-Log -Url $EnviarLogPara -Arquivo $arquivoLog -Resultado $resultado }
+        if ($transcrito) { try { Stop-Transcript | Out-Null } catch { } }
+        if ($iniciada) {
+            if ($arquivoLog) { Write-Mensagem "Log: $arquivoLog" }
+            # No modo silencioso, o log vai mesmo sem o arquivo (a pasta pode ter sido recusada): o suporte fica sabendo.
+            if ($EnviarLogPara -match '^https://\S+$' -and ($arquivoLog -or $Silencioso)) {
+                $Progresso.Passo = $Progresso.Total
+                Show-Progresso 'Enviando o relatório ao suporte'
+                $texto = if ($Silencioso) { $LinhasLog -join "`r`n" }
+                         else { "$(Get-Content -LiteralPath $arquivoLog -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)" }
+                $enviado = Send-Log -Url $EnviarLogPara -Texto $texto -Arquivo $arquivoLog -Resultado $resultado
+            }
+        }
+        # A única mensagem do modo silencioso na tela.
+        if ($iniciada -and $Silencioso) {
+            Hide-Progresso
+            if ($erroGeral) { Microsoft.PowerShell.Utility\Write-Host 'Não deu para preparar o computador. Avise o suporte.' -ForegroundColor Red }
+            elseif (-not $enviado) { Microsoft.PowerShell.Utility\Write-Host 'Terminou, mas o relatório não chegou ao suporte. Avise o suporte.' -ForegroundColor Yellow }
+            else { Microsoft.PowerShell.Utility\Write-Host 'Pronto. O relatório foi para o suporte.' -ForegroundColor Green }
         }
     }
 } @args
